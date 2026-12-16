@@ -1,0 +1,123 @@
+name: Build NexusSU APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "29.0.14206865"
+  GRADLE_VERSION: "8.7"
+
+jobs:
+  # ------------------------------------------------------------------ daemon
+  daemon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android NDK
+        run: |
+          set -eux
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          set -eux
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Build nexusd (arm64)
+        working-directory: daemon
+        run: |
+          set -eux
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          cargo build --target aarch64-linux-android --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexusd-aarch64
+          path: daemon/target/aarch64-linux-android/release/nexusd
+          if-no-files-found: error
+
+  # ----------------------------------------------------------------- manager
+  manager:
+    needs: daemon
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexusd-aarch64
+          path: daemon-out
+
+      # Dibawa sebagai jniLibs/libnexusd.so: sistem Android mengekstraknya
+      # otomatis dan bisa dieksekusi lewat applicationInfo.nativeLibraryDir
+      # (sama persis pola ksud di NeGSU).
+      - name: Put nexusd into the app
+        run: |
+          set -eux
+          chmod +x daemon-out/nexusd
+          mkdir -p manager/app/src/main/jniLibs/arm64-v8a
+          cp daemon-out/nexusd manager/app/src/main/jniLibs/arm64-v8a/libnexusd.so
+
+      # Kunci penandatanganan APK. Tambahkan secret repo KEYSTORE (base64
+      # dari .jks), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD supaya kunci
+      # tetap sama di setiap build. Tanpa itu dipakai kunci sementara yang
+      # berbeda setiap run (cukup untuk uji coba, bukan untuk rilis).
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KS_KEYPASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eu
+          cd manager
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > key.jks
+          else
+            echo "::warning::No KEYSTORE secret, using a throwaway key. The signature will differ on every build."
+            KS_PASS=nexussu-temp-pass; KS_ALIAS=nexussu; KS_KEYPASS=nexussu-temp-pass
+            keytool -genkeypair -keystore key.jks -storepass "$KS_PASS" -keypass "$KS_KEYPASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=NexusSU"
+          fi
+          {
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$KS_ALIAS"
+            echo "KEY_PASSWORD=$KS_KEYPASS"
+          } >> gradle.properties
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build APK
+        working-directory: manager
+        run: gradle assembleRelease --no-daemon
+
+      - name: Collect APK
+        run: |
+          set -eux
+          mkdir -p out
+          apk=$(ls manager/app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$apk" out/NexusSU.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NexusSU-apk
+          path: out/NexusSU.apk
+          if-no-files-found: error
