@@ -1,4 +1,5 @@
 mod kernel_iface;
+mod ksu_uapi;
 mod modules;
 mod status;
 

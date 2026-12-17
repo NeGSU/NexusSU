@@ -7,6 +7,12 @@ edition = "2021"
 name = "nexusd"
 path = "src/main.rs"
 
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+bindgen = "0.69"
+
 [profile.release]
 opt-level = "z"
 lto = true

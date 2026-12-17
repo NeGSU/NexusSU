@@ -1,4 +1,4 @@
-name: Build NexusSU APK
+name: Build NexusSU
 
 on:
   push:
@@ -8,8 +8,111 @@ on:
 env:
   NDK_VERSION: "29.0.14206865"
   GRADLE_VERSION: "8.7"
+  DDK_RELEASE: "20260828"
 
 jobs:
+  # ---------------------------------------------------------------- signing key
+  # kernel/ memvalidasi aplikasi manager lewat sertifikat tanda tangannya
+  # (KSU_EXPECTED_SIZE/KSU_EXPECTED_HASH, dikompail ke modul kernel saat
+  # build). Supaya modul kernel (job `lkm`) dan APK (job `manager`) memakai
+  # SERTIFIKAT YANG SAMA, kuncinya dibuat sekali di sini dan dipakai ulang.
+  #
+  # Tambahkan secret repo KEYSTORE (base64 dari .jks), KEYSTORE_PASSWORD,
+  # KEY_ALIAS, KEY_PASSWORD supaya kunci tetap sama di setiap build (wajib
+  # untuk rilis sungguhan). Tanpa itu dipakai kunci sementara yang berbeda
+  # setiap run — cukup untuk uji coba kernel_iface, tidak untuk rilis.
+  keys:
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE != '' }}
+    outputs:
+      size: ${{ steps.cert.outputs.size }}
+      hash: ${{ steps.cert.outputs.hash }}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Prepare signing key
+        id: cert
+        env:
+          KS_B64: ${{ secrets.KEYSTORE }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -eu
+          mkdir -p keyout
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > keyout/key.jks
+          else
+            echo "::warning::No KEYSTORE secret, using a throwaway key. The signature will differ on every build."
+            KS_PASS=nexussu-temp-pass; KS_ALIAS=nexussu
+            keytool -genkeypair -keystore keyout/key.jks -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=NexusSU"
+          fi
+          keytool -exportcert -keystore keyout/key.jks -storepass "$KS_PASS" -alias "$KS_ALIAS" > /tmp/cert.der
+          size=$(printf '0x%x' "$(wc -c < /tmp/cert.der)")
+          hash=$(sha256sum /tmp/cert.der | cut -d' ' -f1)
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          echo "KSU_EXPECTED_SIZE=$size" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "KSU_EXPECTED_HASH=$hash" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Hanya kunci sementara yang dibagi lewat artifact (1 hari). Kunci
+      # asli dari secrets TIDAK PERNAH diunggah.
+      - uses: actions/upload-artifact@v4
+        if: env.HAS_KEYSTORE != 'true'
+        with:
+          name: throwaway-key
+          path: keyout/key.jks
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------- kernelsu.ko per KMI
+  lkm:
+    needs: keys
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-${{ env.DDK_RELEASE }}
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build kernelsu.ko
+        env:
+          KMI: ${{ matrix.kmi }}
+          EXPECTED_SIZE: ${{ needs.keys.outputs.size }}
+          EXPECTED_HASH: ${{ needs.keys.outputs.hash }}
+        run: |
+          set -eux
+          cd kernel
+          make -j"$(nproc)" CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+            KSU_PACKAGE_NAME=com.nexussu.user \
+            KSU_EXPECTED_SIZE="$EXPECTED_SIZE" KSU_EXPECTED_HASH="$EXPECTED_HASH"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp kernelsu.ko "$GITHUB_WORKSPACE/out/${KMI}_kernelsu.ko"
+          llvm-strip -d "$GITHUB_WORKSPACE/out/${KMI}_kernelsu.ko"
+          ls -la "$GITHUB_WORKSPACE/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/${{ matrix.kmi }}_kernelsu.ko
+          if-no-files-found: error
+
   # ------------------------------------------------------------------ daemon
   daemon:
     runs-on: ubuntu-latest
@@ -22,6 +125,11 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      # bindgen (lihat daemon/build.rs) butuh libclang untuk membaca header
+      # kernel di ../kernel/include/uapi/ksu.h.
+      - name: Install libclang (for bindgen)
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev clang
 
       - name: Install Rust
         run: |
@@ -48,8 +156,10 @@ jobs:
 
   # ----------------------------------------------------------------- manager
   manager:
-    needs: daemon
+    needs: [keys, daemon]
     runs-on: ubuntu-latest
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -73,10 +183,14 @@ jobs:
           mkdir -p manager/app/src/main/jniLibs/arm64-v8a
           cp daemon-out/nexusd manager/app/src/main/jniLibs/arm64-v8a/libnexusd.so
 
-      # Kunci penandatanganan APK. Tambahkan secret repo KEYSTORE (base64
-      # dari .jks), KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD supaya kunci
-      # tetap sama di setiap build. Tanpa itu dipakai kunci sementara yang
-      # berbeda setiap run (cukup untuk uji coba, bukan untuk rilis).
+      - uses: actions/download-artifact@v4
+        if: env.HAS_KEYSTORE != 'true'
+        with:
+          name: throwaway-key
+          path: manager
+
+      # Kunci yang SAMA dengan yang dipakai job `keys` untuk kompail modul
+      # kernel, supaya kernel mengenali APK ini sebagai manager yang sah.
       - name: Prepare signing key
         env:
           KS_B64: ${{ secrets.KEYSTORE }}
@@ -89,11 +203,9 @@ jobs:
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > key.jks
           else
-            echo "::warning::No KEYSTORE secret, using a throwaway key. The signature will differ on every build."
             KS_PASS=nexussu-temp-pass; KS_ALIAS=nexussu; KS_KEYPASS=nexussu-temp-pass
-            keytool -genkeypair -keystore key.jks -storepass "$KS_PASS" -keypass "$KS_KEYPASS" \
-              -alias "$KS_ALIAS" -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=NexusSU"
           fi
+          test -f key.jks
           {
             echo "KEYSTORE_FILE=key.jks"
             echo "KEYSTORE_PASSWORD=$KS_PASS"
